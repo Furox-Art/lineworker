@@ -269,3 +269,53 @@ fn a_gitea_actions_status_says_how_long_it_ran_and_whether_it_was_cancelled() {
     assert_eq!(go_duration(""), None);
     assert_eq!(go_duration("soon"), None);
 }
+
+#[test]
+fn the_queue_s_own_statuses_do_not_keep_a_pull_request_from_being_green() {
+    // `gitea-mq` is required so that a scheduled merge waits for the queue; before the pull
+    // request is queued it has not reported, and that must not read as "checks still running".
+    let combined = json!({"statuses": [
+        {"context": "CI / check (pull_request)", "status": "success", "updated_at": "2026-11-19T06:00:00Z"},
+        {"context": "gitea-mq/CI / check (push)", "status": "failure", "updated_at": "2026-11-19T06:00:00Z"}
+    ]});
+    let required = vec![
+        "CI / check (pull_request)".to_string(),
+        "gitea-mq".to_string(),
+    ];
+    let seen: Vec<_> = checks(&combined, &required)
+        .iter()
+        .map(|c| (c.name.clone(), c.required))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("CI / check (pull_request)".to_string(), true),
+            ("gitea-mq/CI / check (push)".to_string(), false),
+        ]
+    );
+    assert!(queue_guarded(&required));
+    assert!(queue_guarded(&["gitea-mq/merge".to_string()]));
+    assert!(!queue_guarded(&["CI / check (pull_request)".to_string()]));
+    assert!(!queue_guarded(&[]));
+}
+
+#[test]
+fn a_head_the_queue_already_passed_is_ready_to_merge() {
+    let head_commit = json!({"commit": {"committer": {"date": "2026-11-19T05:00:00Z"}}});
+    let read = |state: &str| {
+        let combined = json!({"statuses": [
+            {"context": "gitea-mq", "status": state, "updated_at": "2026-11-19T06:00:00Z"}]});
+        pull_request(PullData {
+            detail: &detail(),
+            head_commit: &head_commit,
+            checks: checks(&combined, &["gitea-mq".to_string()]),
+            reviews: &json!([]),
+            comments: &json!([]),
+            base_moved_at: 1,
+            queue: Queue::NotQueued,
+        })
+        .merge_ready
+    };
+    assert!(read("success"));
+    assert!(!read("failure"));
+}

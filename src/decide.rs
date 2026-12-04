@@ -6,7 +6,7 @@
 //! repair cannot fix or the budget does not allow.
 
 use crate::classify::{Class, Rules, SkipReason, State, classify};
-use crate::mainline::MainState;
+use crate::mainline::{DirectPushRules, MainState};
 use crate::model::{CheckState, PullRequest, Queue, RemovalReason, Time};
 
 const DAY: Time = 24 * 3600;
@@ -14,6 +14,8 @@ const DAY: Time = 24 * 3600;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub rules: Rules,
+    /// Direct pushes to the default branch that are not bypass merges.
+    pub direct_pushes: DirectPushRules,
     /// How long a pull request stays in one class, with no push or comment of its author,
     /// before lineworker acts.
     pub act_after_secs: Time,
@@ -27,6 +29,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             rules: Rules::default(),
+            direct_pushes: DirectPushRules::default(),
             act_after_secs: 10 * 60,
             author_wait_secs: 10 * 60,
             max_repairs_per_day: 3,

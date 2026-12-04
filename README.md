@@ -32,6 +32,11 @@ GITHUB_TOKEN=... lineworker scan --github owner/repo
 GITEA_URL=https://gitea.example.com GITEA_TOKEN=... lineworker scan --gitea owner/repo
 ```
 
+Commits pushed straight to the default branch are reported as bypass merges unless the
+configuration expects them (an automation's image updates, for example):
+`lineworker scan --github owner/repo --config lineworker.toml`, see
+[Configuration](docs/design.md#configuration).
+
 ```text
 acme/shop · default branch main: green
 #41 feat: refunds

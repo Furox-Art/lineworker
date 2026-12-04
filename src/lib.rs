@@ -8,6 +8,7 @@
 //! the model, and [`scan`] reports the decisions without acting. See `docs/design.md`.
 
 pub mod classify;
+pub mod config;
 pub mod decide;
 pub mod forge;
 pub mod gitea;

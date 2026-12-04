@@ -78,6 +78,15 @@ pub enum Queue {
     },
 }
 
+/// A review thread of a pull request: who opened it and whether it is resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewThread {
+    pub author: String,
+    pub resolved: bool,
+    /// When its first comment was written.
+    pub created_at: Option<Time>,
+}
+
 /// One repair lineworker ran, read back from its marked comment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repair {
@@ -96,8 +105,17 @@ pub struct History {
     /// Heads whose infrastructure failure lineworker already reran.
     pub reruns: Vec<String>,
     pub repairs: Vec<Repair>,
-    /// Heads at which lineworker handed the pull request to a person.
-    pub handed: Vec<String>,
+    /// When lineworker handed the pull request to a person.
+    pub handed: Vec<Handed>,
+}
+
+/// A hand-off to a person, read back from its marker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handed {
+    pub head: String,
+    /// The class the pull request was in (see `Class::slug`); `None` from a marker without one,
+    /// which counts for every class.
+    pub class: Option<String>,
 }
 
 /// One open pull request.
@@ -126,6 +144,10 @@ pub struct PullRequest {
     pub checks: Vec<Check>,
     pub queue: Queue,
     pub last_author_comment_at: Option<Time>,
+    /// The author's comments: when, and the body.
+    pub author_comments: Vec<(Time, String)>,
+    /// Its review threads (GitHub; none on Gitea).
+    pub review_threads: Vec<ReviewThread>,
     /// The notifier knows a working session of the author (for example through chappe).
     pub author_session_active: bool,
     pub history: History,
@@ -165,6 +187,8 @@ pub(crate) mod tests {
             checks: vec![check("ci", CheckState::Success, Some(at + 60))],
             queue: Queue::Queued { since: at + 70 },
             last_author_comment_at: None,
+            author_comments: vec![],
+            review_threads: vec![],
             author_session_active: false,
             history: History::default(),
         }

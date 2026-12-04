@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::forge::{Forge, Snapshot};
 use crate::mainline::{MainCommit, MainInput, touches_code};
 use crate::markers;
-use crate::model::{Check, CheckState, Failure, Mergeable, PullRequest, Queue, Time};
+use crate::model::{Check, CheckState, Failure, Mergeable, PullRequest, Queue, ReviewThread, Time};
 use crate::time::parse_rfc3339;
 
 const API: &str = "https://api.github.com";
@@ -49,6 +49,31 @@ impl GitHub {
     pub(crate) fn get(&self, path: &str) -> Result<Value, String> {
         let body = self.get_text(path)?;
         serde_json::from_str(&body).map_err(|e| format!("GET {path}: {e}"))
+    }
+
+    /// Every review thread of a pull request (GraphQL, which needs a token).
+    fn review_threads_of(&self, repo: &str, number: u64) -> Result<Vec<ReviewThread>, String> {
+        if self.token.is_none() {
+            return Err("reading review threads needs a token".into());
+        }
+        let (owner, name) = repo.split_once('/').unwrap_or_default();
+        let mut threads = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let query = serde_json::json!({
+                "query": REVIEW_THREADS,
+                "variables": {"owner": owner, "name": name, "number": number, "after": after},
+            });
+            let answer = self.send("POST", &crate::github_write::graphql_url(&self.api), &query)?;
+            if let Some(e) = crate::github_write::graphql_errors(&answer) {
+                return Err(e);
+            }
+            threads.extend(review_threads(&answer));
+            after = next_threads_page(&answer);
+            if after.is_none() {
+                return Ok(threads);
+            }
+        }
     }
 
     /// Every page of a list; `path` ends with `?` or a query string.
@@ -145,6 +170,8 @@ impl Forge for GitHub {
             .unwrap_or_default();
         let required = required_checks(&rules);
         let merge_queue = has_merge_queue(&rules);
+        let threads_required = threads_must_be_resolved(&rules);
+        let mut warnings = Vec::new();
         let commits = self.get(&format!("{r}/commits?sha={default_branch}&per_page=30"))?;
         let base_moved_at = commits[0]["commit"]["committer"]["date"]
             .as_str()
@@ -163,6 +190,21 @@ impl Forge for GitHub {
             .as_ref()
             .and_then(|_| self.get("/user").ok())
             .and_then(|u| u["login"].as_str().map(str::to_string));
+        // The checks of the newest commit of the default branch, to report a red one.
+        let head_checks = match commits[0]["sha"].as_str() {
+            Some(sha) => {
+                let runs = self.get(&format!("{r}/commits/{sha}/check-runs?per_page=100"));
+                let statuses = self.get(&format!("{r}/commits/{sha}/status"));
+                match (runs, statuses) {
+                    (Ok(runs), Ok(statuses)) => checks(&runs, &statuses, &required),
+                    (Err(e), _) | (_, Err(e)) => {
+                        warnings.push(format!("checks of the newest commit not read: {e}"));
+                        vec![]
+                    }
+                }
+            }
+            None => vec![],
+        };
         let mut pulls = Vec::new();
         for item in self
             .get(&format!("{r}/pulls?state=open&per_page=100"))?
@@ -181,7 +223,17 @@ impl Forge for GitHub {
             // Every page: lineworker's markers may be anywhere in a long discussion.
             let reviews = Value::Array(self.get_all(&format!("{r}/pulls/{number}/reviews?"))?);
             let comments = Value::Array(self.get_all(&format!("{r}/issues/{number}/comments?"))?);
+            // Threads only block where the rules require them resolved.
+            let review_threads = if threads_required {
+                self.review_threads_of(repo, number).unwrap_or_else(|e| {
+                    warnings.push(format!("#{number}: review threads not read: {e}"));
+                    vec![]
+                })
+            } else {
+                vec![]
+            };
             pulls.push(pull_request(PullData {
+                review_threads,
                 me: me.as_deref(),
                 merge_queue,
                 detail: &detail,
@@ -199,8 +251,10 @@ impl Forge for GitHub {
             // GitHub refuses auto-merge on a pull request that is ready to merge (unless a merge
             // queue takes it), so enabling it never merges at once; it needs auto-merge allowed.
             can_queue: info["allow_auto_merge"] == true,
+            warnings,
             pulls,
             main: MainInput {
+                head_checks,
                 runs: vec![],
                 scheduled,
                 commits: main_commits(&commits),
@@ -463,6 +517,56 @@ pub fn commit_files(detail: &Value) -> Option<Vec<String>> {
     )
 }
 
+/// The author's own comments (when, body), lineworker's markers left out; `comments` are
+/// `(author, body, created_at)`.
+pub fn author_comments(comments: &[(&str, &str, Time)], author: &str) -> Vec<(Time, String)> {
+    comments
+        .iter()
+        .filter(|(user, body, _)| *user == author && !markers::is_marked(body))
+        .map(|(_, body, at)| (*at, body.to_string()))
+        .collect()
+}
+
+/// The review threads of a pull request, from the GraphQL answer of [`REVIEW_THREADS`].
+pub fn review_threads(answer: &Value) -> Vec<ReviewThread> {
+    answer["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| ReviewThread {
+            author: t["comments"]["nodes"][0]["author"]["login"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            resolved: t["isResolved"].as_bool().unwrap_or(false),
+            created_at: t["comments"]["nodes"][0]["createdAt"]
+                .as_str()
+                .and_then(parse_rfc3339),
+        })
+        .collect()
+}
+
+/// The cursor of the next page of review threads, if there is one.
+pub fn next_threads_page(answer: &Value) -> Option<String> {
+    let info = &answer["data"]["repository"]["pullRequest"]["reviewThreads"]["pageInfo"];
+    (info["hasNextPage"] == true)
+        .then(|| info["endCursor"].as_str().map(str::to_string))
+        .flatten()
+}
+
+/// Whether the rules of a branch require review threads to be resolved before a merge.
+pub fn threads_must_be_resolved(rules: &Value) -> bool {
+    rules.as_array().into_iter().flatten().any(|r| {
+        r["type"] == "pull_request" && r["parameters"]["required_review_thread_resolution"] == true
+    })
+}
+
+/// The GraphQL query of a page of review threads of a pull request: who opened each and when.
+pub const REVIEW_THREADS: &str = "query($owner: String!, $name: String!, $number: Int!, $after: String) { \
+    repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
+    reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } \
+    nodes { isResolved comments(first: 1) { nodes { author { login } createdAt } } } } } } }";
+
 pub(crate) fn ends_with_pr_number(subject: &str) -> bool {
     subject
         .trim_end()
@@ -473,6 +577,8 @@ pub(crate) fn ends_with_pr_number(subject: &str) -> bool {
 
 /// What one pull request is made of.
 pub struct PullData<'a> {
+    /// From GraphQL `reviewThreads` (see [`review_threads`]); empty without a token.
+    pub review_threads: Vec<ReviewThread>,
     /// The account of the token, whose markers are trusted (see [`markers::trusted`]).
     pub me: Option<&'a str>,
     /// The default branch has a merge queue.
@@ -549,6 +655,8 @@ pub fn pull_request(d: PullData<'_>) -> PullRequest {
         checks: d.checks,
         queue,
         last_author_comment_at,
+        author_comments: author_comments(&comments, &author),
+        review_threads: d.review_threads,
         author_session_active: false,
         history: markers::history(markers::trusted(&comments, d.me)),
         author,

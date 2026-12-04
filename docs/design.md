@@ -56,7 +56,7 @@ Before classifying pull requests, the detector checks the default branch:
 | Signal | How it is seen |
 | --- | --- |
 | Main is red | Two or more consecutive queue runs that held different pull requests failed in the same job and test, or the scheduled run of the default branch failed. |
-| Bypass merge | A commit on the default branch that did not come through the queue and changes code. |
+| Bypass merge | A commit on the default branch that did not come through the queue and changes code (more than Markdown, licences, `docs/`). Direct pushes the configuration expects, by author or by subject pattern (an automation that pushes image updates straight to `main`), are not bypass merges. |
 
 While the default branch is red, per-pull-request repair stops; pull requests whose failure matches
 are not touched. The detector names the likely cause (the commits between the last green and the
@@ -135,6 +135,18 @@ Everything specific to one setup is an adapter chosen in configuration:
 | Runner of a repair | a local process, a container, a Kubernetes Job |
 | Notifier | chappe, none |
 | Model access | a Claude subscription token or an API key; the model is configuration |
+
+## Configuration
+
+One TOML file, given with `--config FILE`, holds what differs per repository; without it every
+repository gets the defaults. A misspelt key is an error, not a silent default.
+
+```toml
+[[repository]]
+name = "acme/deploy"
+direct_push_authors = ["fluxcdbot"]                  # account, commit author name or e-mail
+direct_push_subjects = ["chore(*): update image to *"] # the whole subject; * is any text
+```
 
 ## Budget and limits
 

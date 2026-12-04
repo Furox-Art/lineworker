@@ -129,6 +129,7 @@ impl Forge for Gitea {
             main: MainInput {
                 runs: vec![],
                 scheduled: None,
+                // The list has the files of each commit, so code is told from documentation.
                 commits: main_commits_with(&commits, merged_from_pull),
                 red_issue_closed_at: None,
             },
@@ -577,5 +578,26 @@ mod tests {
         ));
         assert!(merged_from_pull("fix: x (#12)"));
         assert!(!merged_from_pull("hotfix straight to main"));
+    }
+
+    #[test]
+    fn the_commit_list_says_which_direct_pushes_change_only_documentation() {
+        // Trimmed from `GET /repos/{repo}/commits`, which lists the files of each commit.
+        let commits = json!([
+            {"sha": "c2", "parents": [{"sha": "c1"}], "author": {"login": "flux"},
+             "commit": {"message": "docs: typo", "author": {"name": "Flux", "email": "flux@example.com"},
+                        "committer": {"date": "2026-11-19T02:00:00Z"}},
+             "files": [{"filename": "docs/a.md", "status": "modified"}]},
+            {"sha": "c1", "parents": [],
+             "commit": {"message": "chore: update image to 1.2", "author": {"name": "Flux", "email": "flux@example.com"},
+                        "committer": {"date": "2026-11-19T01:00:00Z"}},
+             "files": [{"filename": "apps/web.yaml", "status": "modified"}]}
+        ]);
+        let main = main_commits_with(&commits, merged_from_pull);
+        let seen: Vec<_> = main
+            .iter()
+            .map(|c| (c.sha.as_str(), c.author.as_str(), c.touches_code))
+            .collect();
+        assert_eq!(seen, vec![("c1", "Flux", true), ("c2", "flux", false)]);
     }
 }

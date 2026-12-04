@@ -7,16 +7,14 @@
 //! latest scheduled run of the default branch and its recent commits.
 //!
 //! Limits of this first version: GitHub's merge queue is not read yet (a pull request with
-//! auto-merge enabled counts as queued); which commits touch code is not known (every commit
-//! that did not come from a pull request counts as a bypass merge); no check is recognized as
-//! an infrastructure failure.
+//! auto-merge enabled counts as queued); no check is recognized as an infrastructure failure.
 
 use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::forge::{Forge, Snapshot};
-use crate::mainline::{MainCommit, MainInput};
+use crate::mainline::{MainCommit, MainInput, touches_code};
 use crate::markers;
 use crate::model::{Check, CheckState, Failure, Mergeable, PullRequest, Queue, Time};
 use crate::time::parse_rfc3339;
@@ -123,6 +121,10 @@ impl Forge for GitHub {
             }));
         }
 
+        let mut main_commits = main_commits(&commits);
+        read_touches_code(&mut main_commits, |sha| {
+            self.get(&format!("{r}/commits/{sha}")).ok()
+        });
         Ok(Snapshot {
             repo: repo.to_string(),
             default_branch,
@@ -130,7 +132,7 @@ impl Forge for GitHub {
             main: MainInput {
                 runs: vec![],
                 scheduled,
-                commits: main_commits(&commits),
+                commits: main_commits,
                 red_issue_closed_at: None,
             },
         })
@@ -280,17 +282,50 @@ pub fn main_commits_with(commits: &Value, from_pull: fn(&str) -> bool) -> Vec<Ma
                 .as_str()
                 .and_then(parse_rfc3339),
         ) {
+            let author = c["author"]["login"]
+                .as_str()
+                .or(c["commit"]["author"]["name"].as_str())
+                .unwrap_or_default();
             out.push(MainCommit {
                 sha: sha.to_string(),
                 at,
+                subject: subject.to_string(),
+                author: author.to_string(),
+                author_email: c["commit"]["author"]["email"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
                 via_queue: from_pull(subject),
-                touches_code: true,
+                // Gitea lists the files; until they are read, a commit counts as changing code.
+                touches_code: commit_files(c).is_none_or(|f| touches_code(&f)),
             });
         }
         next = c["parents"][0]["sha"].as_str().and_then(by_sha);
     }
     out.reverse();
     out
+}
+
+/// The paths a commit changed, from its detail (`files[].filename`); `None` when the answer
+/// does not list them.
+pub fn commit_files(detail: &Value) -> Option<Vec<String>> {
+    let files = detail["files"].as_array()?;
+    Some(
+        files
+            .iter()
+            .filter_map(|f| f["filename"].as_str().map(str::to_string))
+            .collect(),
+    )
+}
+
+/// Reads the files of every commit that did not come from a pull request, to tell code from
+/// documentation; a commit whose files cannot be read keeps counting as code.
+pub fn read_touches_code(commits: &mut [MainCommit], detail: impl Fn(&str) -> Option<Value>) {
+    for c in commits.iter_mut().filter(|c| !c.via_queue) {
+        if let Some(files) = detail(&c.sha).as_ref().and_then(commit_files) {
+            c.touches_code = touches_code(&files);
+        }
+    }
 }
 
 pub(crate) fn ends_with_pr_number(subject: &str) -> bool {
@@ -530,6 +565,70 @@ mod tests {
             vec![("c0", false), ("c1", true), ("c3", true), ("c4", false)]
         );
         assert!(!ends_with_pr_number("fix (#)") && !ends_with_pr_number("fix (#a1)"));
+        assert_eq!(main[3].subject, "hotfix straight to main");
+    }
+
+    #[test]
+    fn the_author_of_a_commit_is_its_account_or_the_name_in_the_commit() {
+        // Trimmed from `GET /repos/{repo}/commits`: a commit of a known account, and one whose
+        // author GitHub could not link to an account.
+        let commits = json!([
+            {"sha": "c2", "parents": [{"sha": "c1"}], "author": null,
+             "commit": {"message": "chore(apps): update image to 1.2.3", "author": {"name": "Flux", "email": "flux@example.com"},
+                        "committer": {"date": "2026-11-19T02:00:00Z"}}},
+            {"sha": "c1", "parents": [], "author": {"login": "fluxcdbot"},
+             "commit": {"message": "chore: x", "author": {"name": "Flux Bot", "email": "fluxcdbot@users.noreply.github.com"},
+                        "committer": {"date": "2026-11-19T01:00:00Z"}}}
+        ]);
+        let main = main_commits(&commits);
+        let authors: Vec<_> = main
+            .iter()
+            .map(|c| (c.author.as_str(), c.author_email.as_str()))
+            .collect();
+        assert_eq!(
+            authors,
+            vec![
+                ("fluxcdbot", "fluxcdbot@users.noreply.github.com"),
+                ("Flux", "flux@example.com")
+            ]
+        );
+    }
+
+    #[test]
+    fn the_files_of_a_commit_are_read() {
+        // Trimmed from `GET /repos/{repo}/commits/{sha}` (Gitea's `/git/commits/{sha}` has the same shape).
+        let detail = json!({"sha": "c1", "files": [
+            {"filename": "README.md", "status": "modified"},
+            {"filename": "src/main.rs", "status": "added"}]});
+        assert_eq!(
+            commit_files(&detail),
+            Some(vec!["README.md".to_string(), "src/main.rs".to_string()])
+        );
+        assert_eq!(commit_files(&json!({"sha": "c1"})), None);
+    }
+
+    #[test]
+    fn commits_that_did_not_come_from_a_pull_request_are_read_for_their_files() {
+        let commit = |sha: &str, parent: Option<&str>, message: &str| {
+            json!({"sha": sha, "parents": parent.map(|p| vec![json!({"sha": p})]).unwrap_or_default(),
+                   "commit": {"message": message, "committer": {"date": "2026-11-19T01:00:00Z"}}})
+        };
+        let mut main = main_commits(&json!([
+            commit("c3", Some("c2"), "docs: typo"),
+            commit("c2", Some("c1"), "fix: x (#4)"),
+            commit("c1", None, "hotfix")
+        ]));
+        let asked = std::cell::RefCell::new(vec![]);
+        read_touches_code(&mut main, |sha| {
+            asked.borrow_mut().push(sha.to_string());
+            match sha {
+                "c3" => Some(json!({"files": [{"filename": "README.md"}]})),
+                _ => None,
+            }
+        });
+        assert_eq!(*asked.borrow(), vec!["c1".to_string(), "c3".to_string()]);
+        let touches: Vec<_> = main.iter().map(|c| c.touches_code).collect();
+        assert_eq!(touches, vec![true, true, false]);
     }
 
     #[test]

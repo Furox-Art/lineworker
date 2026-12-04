@@ -24,10 +24,69 @@ pub struct QueueRun {
 pub struct MainCommit {
     pub sha: String,
     pub at: Time,
+    /// The first line of its message.
+    pub subject: String,
+    /// The forge account of its author, or the name in the commit when there is none.
+    pub author: String,
+    pub author_email: String,
     /// It came through the merge queue.
     pub via_queue: bool,
-    /// It changes more than documentation.
+    /// It changes more than documentation (see [`touches_code`]).
     pub touches_code: bool,
+}
+
+/// Whose direct pushes to the default branch are expected, so they are not bypass merges: for
+/// example the image updates an automation pushes straight to `main`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectPushRules {
+    /// Accounts, commit author names or e-mail addresses, compared without case.
+    pub authors: Vec<String>,
+    /// Patterns of the whole subject; `*` stands for any text.
+    pub subjects: Vec<String>,
+}
+
+impl DirectPushRules {
+    pub fn allows(&self, commit: &MainCommit) -> bool {
+        self.authors.iter().any(|a| {
+            a.eq_ignore_ascii_case(&commit.author) || a.eq_ignore_ascii_case(&commit.author_email)
+        }) || self.subjects.iter().any(|p| glob(p, &commit.subject))
+    }
+}
+
+/// Whether `text` matches `pattern` as a whole, where `*` stands for any text.
+pub fn glob(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(i) => rest = &rest[i + part.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
+
+/// Whether a commit that changed `files` changes more than documentation: Markdown, reStructuredText,
+/// AsciiDoc, licence files and whatever is under `docs/` or `doc/` is documentation.
+pub fn touches_code(files: &[String]) -> bool {
+    files.iter().any(|f| {
+        let lower = f.to_lowercase();
+        let name = lower.rsplit('/').next().unwrap_or_default();
+        let docs = lower.starts_with("docs/")
+            || lower.starts_with("doc/")
+            || name.starts_with("license")
+            || [".md", ".markdown", ".rst", ".adoc"]
+                .iter()
+                .any(|ext| name.ends_with(ext));
+        !docs
+    })
 }
 
 /// What the forge adapter knows about the default branch.
@@ -74,7 +133,7 @@ impl MainState {
     }
 }
 
-pub fn assess(input: &MainInput) -> MainState {
+pub fn assess(input: &MainInput, direct_pushes: &DirectPushRules) -> MainState {
     let mut runs: Vec<&QueueRun> = input.runs.iter().collect();
     runs.sort_by_key(|r| r.finished_at);
     // The failed runs since the last green one, newest first.
@@ -127,7 +186,7 @@ pub fn assess(input: &MainInput) -> MainState {
         bypass_merges: input
             .commits
             .iter()
-            .filter(|c| !c.via_queue && c.touches_code)
+            .filter(|c| !c.via_queue && c.touches_code && !direct_pushes.allows(c))
             .map(|c| c.sha.clone())
             .collect(),
         red_cleared_at: input.red_issue_closed_at,
@@ -155,7 +214,7 @@ mod tests {
             runs: vec![run(&[1, 2], T, None), run(&[3], T + 100, Some("boom"))],
             ..Default::default()
         };
-        assert_eq!(assess(&input).red, None);
+        assert_eq!(assess(&input, &DirectPushRules::default()).red, None);
     }
 
     #[test]
@@ -168,7 +227,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let state = assess(&input);
+        let state = assess(&input, &DirectPushRules::default());
         let red = state.red.clone().unwrap();
         assert_eq!(red.reason, RedReason::SameFailureAcrossBatches);
         assert_eq!(red.since, T + 100);
@@ -183,12 +242,12 @@ mod tests {
             runs: vec![run(&[2], T, Some("boom")), run(&[2], T + 100, Some("boom"))],
             ..Default::default()
         };
-        assert_eq!(assess(&same_batch).red, None);
+        assert_eq!(assess(&same_batch, &DirectPushRules::default()).red, None);
         let different = MainInput {
             runs: vec![run(&[2], T, Some("boom")), run(&[3], T + 100, Some("bang"))],
             ..Default::default()
         };
-        assert_eq!(assess(&different).red, None);
+        assert_eq!(assess(&different, &DirectPushRules::default()).red, None);
     }
 
     #[test]
@@ -201,7 +260,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(assess(&input).red, None);
+        assert_eq!(assess(&input, &DirectPushRules::default()).red, None);
     }
 
     #[test]
@@ -211,14 +270,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            assess(&input).red.unwrap().reason,
+            assess(&input, &DirectPushRules::default())
+                .red
+                .unwrap()
+                .reason,
             RedReason::ScheduledRunFailed
         );
         let passed = MainInput {
             scheduled: Some((T, None)),
             ..Default::default()
         };
-        assert_eq!(assess(&passed).red, None);
+        assert_eq!(assess(&passed, &DirectPushRules::default()).red, None);
     }
 
     #[test]
@@ -228,36 +290,102 @@ mod tests {
             red_issue_closed_at: Some(T + 500),
             ..Default::default()
         };
-        assert_eq!(assess(&input).red, None);
+        assert_eq!(assess(&input, &DirectPushRules::default()).red, None);
         input.runs.push(run(&[4], T + 600, Some("boom")));
-        assert!(assess(&input).red.is_some());
+        assert!(assess(&input, &DirectPushRules::default()).red.is_some());
+    }
+
+    fn commit(sha: &str, via_queue: bool, touches_code: bool) -> MainCommit {
+        MainCommit {
+            sha: sha.into(),
+            at: T,
+            subject: "fix: something".into(),
+            author: "ann".into(),
+            author_email: "ann@example.com".into(),
+            via_queue,
+            touches_code,
+        }
     }
 
     #[test]
     fn code_merged_past_the_queue_is_named() {
         let input = MainInput {
             commits: vec![
-                MainCommit {
-                    sha: "a".into(),
-                    at: T,
-                    via_queue: true,
-                    touches_code: true,
-                },
-                MainCommit {
-                    sha: "b".into(),
-                    at: T + 1,
-                    via_queue: false,
-                    touches_code: true,
-                },
-                MainCommit {
-                    sha: "c".into(),
-                    at: T + 2,
-                    via_queue: false,
-                    touches_code: false,
-                },
+                commit("a", true, true),
+                commit("b", false, true),
+                commit("c", false, false),
             ],
             ..Default::default()
         };
-        assert_eq!(assess(&input).bypass_merges, vec!["b".to_string()]);
+        assert_eq!(
+            assess(&input, &DirectPushRules::default()).bypass_merges,
+            vec!["b".to_string()]
+        );
+    }
+
+    #[test]
+    fn direct_pushes_of_named_automation_are_not_bypass_merges() {
+        let mut flux = commit("f", false, true);
+        flux.author = "fluxcdbot".into();
+        flux.author_email = "fluxcdbot@users.noreply.github.com".into();
+        flux.subject = "chore(apps): update image to 1.2.3".into();
+        let mut by_mail = commit("m", false, true);
+        by_mail.author = "Image Bot".into();
+        by_mail.author_email = "Bot@Example.com".into();
+        let mut by_subject = commit("s", false, true);
+        by_subject.subject = "chore(web): update image to 2.0".into();
+        let person = commit("p", false, true);
+        let input = MainInput {
+            commits: vec![flux, by_mail, by_subject, person],
+            ..Default::default()
+        };
+        let by_author = DirectPushRules {
+            authors: vec!["FluxCDBot".into(), "bot@example.com".into()],
+            subjects: vec![],
+        };
+        assert_eq!(
+            assess(&input, &by_author).bypass_merges,
+            vec!["s".to_string(), "p".to_string()]
+        );
+        let by_pattern = DirectPushRules {
+            authors: vec![],
+            subjects: vec!["chore(*): update image to *".into()],
+        };
+        assert_eq!(
+            assess(&input, &by_pattern).bypass_merges,
+            vec!["m".to_string(), "p".to_string()]
+        );
+    }
+
+    #[test]
+    fn subject_patterns_match_the_whole_subject_with_stars() {
+        assert!(glob(
+            "chore(*): update image to *",
+            "chore(a): update image to 1"
+        ));
+        assert!(glob("release", "release"));
+        assert!(glob("*", ""));
+        assert!(glob("a*b*c", "a-b-b-c"));
+        assert!(!glob("release", "release 2"));
+        assert!(!glob(
+            "chore(*): update image to *",
+            "fix: update image to 1"
+        ));
+        assert!(!glob("a*b", "a-c"));
+    }
+
+    #[test]
+    fn only_documentation_does_not_touch_code() {
+        let files = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(!touches_code(&files(&[
+            "README.md",
+            "docs/design.txt",
+            "LICENSE-MIT"
+        ])));
+        assert!(!touches_code(&files(&["guide/intro.rst", "doc/a.png"])));
+        assert!(!touches_code(&[]));
+        assert!(touches_code(&files(&["README.md", "src/main.rs"])));
+        assert!(touches_code(&files(&["requirements.txt"])));
+        assert!(touches_code(&files(&["deploy/app.yaml"])));
     }
 }

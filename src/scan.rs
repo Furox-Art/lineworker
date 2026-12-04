@@ -20,7 +20,7 @@ pub fn run(forge: &dyn Forge, repo: &str, now: Time, config: &Config) -> Result<
 
 /// The report of a scan, for people.
 pub fn report(snapshot: &Snapshot, now: Time, config: &Config) -> String {
-    let main = assess(&snapshot.main);
+    let main = assess(&snapshot.main, &config.direct_pushes);
     let mut out = String::new();
     let _ = writeln!(
         out,

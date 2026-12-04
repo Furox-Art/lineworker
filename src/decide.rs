@@ -6,6 +6,7 @@
 //! repair cannot fix or the budget does not allow.
 
 use crate::classify::{Class, Rules, SkipReason, State, classify};
+use crate::infra::InfraRules;
 use crate::mainline::{DirectPushRules, MainState};
 use crate::model::{CheckState, PullRequest, Queue, RemovalReason, Time};
 
@@ -16,6 +17,8 @@ pub struct Config {
     pub rules: Rules,
     /// Direct pushes to the default branch that are not bypass merges.
     pub direct_pushes: DirectPushRules,
+    /// What tells an infrastructure failure from a failure of the change.
+    pub infrastructure: InfraRules,
     /// How long a pull request stays in one class, with no push or comment of its author,
     /// before lineworker acts.
     pub act_after_secs: Time,
@@ -30,6 +33,7 @@ impl Default for Config {
         Config {
             rules: Rules::default(),
             direct_pushes: DirectPushRules::default(),
+            infrastructure: InfraRules::default(),
             act_after_secs: 10 * 60,
             author_wait_secs: 10 * 60,
             max_repairs_per_day: 3,
@@ -43,8 +47,9 @@ pub enum Action {
     NotifyAuthor { class: Class },
     /// Put a green pull request into the merge queue.
     Queue,
-    /// Rerun a check that failed before the repository's own commands ran.
-    RerunInfrastructure { check: String },
+    /// Rerun the checks that failed before the repository's own commands ran (every failed
+    /// required check of the head).
+    RerunInfrastructure { checks: Vec<String> },
     /// Merge the default branch into the pull request and resolve the conflict.
     RepairConflict,
     /// Fix what the failing check names.
@@ -162,15 +167,19 @@ pub fn decide(pr: &PullRequest, main: &MainState, now: Time, config: &Config) ->
 }
 
 fn repair_failure(pr: &PullRequest, class: Class, now: Time, config: &Config) -> Decision {
-    // An infrastructure failure gets one rerun per head, without a model.
+    // An infrastructure failure gets one rerun per head, without a model; only when every
+    // failed required check is one, since a rerun cannot fix a failure of the change.
+    let failed: Vec<_> = pr
+        .checks
+        .iter()
+        .filter(|c| c.required && c.state == CheckState::Failure)
+        .collect();
     if !pr.history.reruns.contains(&pr.head)
-        && let Some(check) = pr
-            .checks
-            .iter()
-            .find(|c| c.required && c.state == CheckState::Failure && c.infrastructure)
+        && !failed.is_empty()
+        && failed.iter().all(|c| c.infrastructure)
     {
         return Decision::Act(Action::RerunInfrastructure {
-            check: check.name.clone(),
+            checks: failed.iter().map(|c| c.name.clone()).collect(),
         });
     }
     match budget(pr, now, config) {
@@ -378,10 +387,34 @@ mod tests {
         assert_eq!(
             decide_now(&pr, &MainState::default(), LATER),
             Decision::Act(Action::RerunInfrastructure {
-                check: "test".into()
+                checks: vec!["test".into()]
             })
         );
         pr.history.reruns.push("h1".into());
+        assert_eq!(
+            decide_now(&pr, &MainState::default(), LATER),
+            Decision::Act(Action::RepairFailure { class: Class::Red })
+        );
+        // Every failed check is rerun, not only the first.
+        let mut pr = pull(T);
+        pr.queue = Queue::NotQueued;
+        let mut lost = check("test", CheckState::Failure, Some(T + 100));
+        lost.infrastructure = true;
+        let mut also = lost.clone();
+        also.name = "build".into();
+        pr.checks = vec![lost, also];
+        assert_eq!(
+            decide_now(&pr, &MainState::default(), LATER),
+            Decision::Act(Action::RerunInfrastructure {
+                checks: vec!["test".into(), "build".into()]
+            })
+        );
+        // Next to a failure of the change, a rerun would not help.
+        let mut pr = pull(T);
+        pr.queue = Queue::NotQueued;
+        let mut flaky = check("test", CheckState::Failure, Some(T + 100));
+        flaky.infrastructure = true;
+        pr.checks = vec![flaky, check("lint", CheckState::Failure, Some(T + 100))];
         assert_eq!(
             decide_now(&pr, &MainState::default(), LATER),
             Decision::Act(Action::RepairFailure { class: Class::Red })

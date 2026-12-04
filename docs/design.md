@@ -69,6 +69,20 @@ fixes.
 A head that the queue removed for a failed check is not queued again until something changed: a
 new commit in the pull request, or a new default branch after the "main is red" issue was closed.
 
+### Infrastructure failures (no model)
+
+A failed required check is the infrastructure's, not the change's, when it was cancelled, when
+it failed in less than a few seconds (2 by default: it never got to the repository's commands,
+like Gitea's "Failing after 1s" after the action cache was cleaned; a policy check failing in 3 s
+is the change's), when its name matches a configured job that only prepares a runner, or when
+its summary or the end of its log contains a known text ("remote not found", "the runner has
+received a shutdown signal", "lost communication with the server", "toomanyrequests", plus
+configured ones). A person cancelling a job cannot be told from the forge cancelling it; a
+cancelled job counts as the infrastructure's and gets its one rerun. The log is read only when the other signals do not settle
+it, and only for pull requests that are red or were removed from the queue. A timeout is not such a sign: a test can hang. Such a check is rerun once per head, and only
+when every failed required check is one; a second failure is the change's. A cancelled
+scheduled run says nothing about the default branch.
+
 ### Order of action
 
 1. **Tell the author**, if its session is known to be active (through
@@ -146,6 +160,9 @@ repository gets the defaults. A misspelt key is an error, not a silent default.
 name = "acme/deploy"
 direct_push_authors = ["fluxcdbot"]                  # account, commit author name or e-mail
 direct_push_subjects = ["chore(*): update image to *"] # the whole subject; * is any text
+infrastructure_fast_failure_secs = 1                  # less than; default 2, 0 is off
+infrastructure_jobs = ["*setup*"]                     # check names that only prepare a runner
+infrastructure_log_patterns = ["registry unavailable"] # added to the built-in texts
 ```
 
 ## Budget and limits

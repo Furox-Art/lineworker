@@ -211,3 +211,75 @@ fn the_files_of_a_commit_are_read() {
         .collect();
     assert_eq!(commit_files(&json!({"files": many})), None);
 }
+
+#[test]
+fn a_failed_check_run_says_how_long_it_ran_whether_it_was_cancelled_and_where_its_log_is() {
+    // Trimmed from `GET /repos/{repo}/commits/{sha}/check-runs`.
+    let runs = json!({"check_runs": [
+        {"id": 41, "name": "test", "status": "completed", "conclusion": "failure",
+         "started_at": "2026-11-19T06:00:00Z", "completed_at": "2026-11-19T06:00:04Z",
+         "output": {"title": "Process completed with exit code 1"}, "app": {"slug": "github-actions"}},
+        {"id": 42, "name": "build", "status": "completed", "conclusion": "cancelled",
+         "started_at": "2026-11-19T06:00:00Z", "completed_at": "2026-11-19T06:05:00Z",
+         "output": {"title": null}, "app": {"slug": "github-actions"}},
+        {"id": 43, "name": "external", "status": "completed", "conclusion": "failure",
+         "started_at": null, "completed_at": "2026-11-19T06:05:00Z",
+         "output": {"title": "Failed"}, "app": {"slug": "some-ci"}}
+    ]});
+    let statuses = json!({"statuses": [
+        {"context": "legacy/ci", "state": "error", "description": "runner lost", "updated_at": "2026-11-19T06:02:00Z"}
+    ]});
+    let all = checks(&runs, &statuses, &[]);
+    let seen: Vec<_> = all
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.duration,
+                c.cancelled,
+                c.summary.as_str(),
+                c.log_ref.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (
+                "test",
+                Some(4),
+                false,
+                "Process completed with exit code 1",
+                Some("41")
+            ),
+            ("build", Some(300), true, "", Some("42")),
+            ("external", None, false, "Failed", None),
+            ("legacy/ci", None, false, "runner lost", None),
+        ]
+    );
+}
+
+#[test]
+fn a_cancelled_scheduled_run_says_nothing_about_main() {
+    let cancelled = json!({"workflow_runs": [
+        {"name": "nightly", "status": "completed", "conclusion": "cancelled", "updated_at": "2026-11-19T02:00:00Z"}
+    ]});
+    assert_eq!(scheduled_run(&cancelled), None);
+    // The run before a cancelled one still counts.
+    let failed_before = json!({"workflow_runs": [
+        {"name": "nightly", "status": "completed", "conclusion": "cancelled", "updated_at": "2026-11-20T02:00:00Z"},
+        {"name": "nightly", "status": "completed", "conclusion": "failure", "updated_at": "2026-11-19T02:00:00Z"}
+    ]});
+    let (at, failure) = scheduled_run(&failed_before).unwrap();
+    assert_eq!(at, parse_rfc3339("2026-11-19T02:00:00Z").unwrap());
+    assert!(failure.is_some());
+}
+
+#[test]
+fn only_the_end_of_a_long_log_is_kept() {
+    let log = format!("{}{}", "a".repeat(100_000), "b".repeat(1000));
+    let tail = read_tail(std::io::Cursor::new(log.as_bytes()), 1000).unwrap();
+    assert_eq!(tail, "b".repeat(1000).into_bytes());
+    let short = read_tail(std::io::Cursor::new(b"short".to_vec()), 1000).unwrap();
+    assert_eq!(short, b"short");
+}

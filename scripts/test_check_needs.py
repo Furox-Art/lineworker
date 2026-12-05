@@ -11,7 +11,7 @@ cn = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(cn)
 bad = cn.bad_jobs
 
-SKIPPABLE = {"tests-changed", "review-bot"}
+SKIPPABLE = {"tests-changed", "issue-linked", "review-bot"}
 
 
 def needs(**results):
@@ -37,6 +37,20 @@ class CheckNeedsTests(unittest.TestCase):
     def test_allowed_job_still_fails_on_failure(self):
         self.assertEqual(bad(needs(**{"review-bot": "failure"}), SKIPPABLE), ["review-bot"])
 
+    def test_pull_request_event_allows_no_skips(self):
+        self.assertEqual(
+            bad(needs(**{"tests-changed": "skipped"}), SKIPPABLE, "pull_request"),
+            ["tests-changed"],
+        )
+        self.assertEqual(bad(needs(**{"tests-changed": "skipped"}), SKIPPABLE, "push"), [])
+
+    def test_main_rejects_a_needs_that_is_not_an_object(self):
+        import os
+        from unittest import mock
+        for value in ("null", "[]", "x"):
+            with mock.patch.dict(os.environ, {"NEEDS": value}), mock.patch("sys.stderr"):
+                self.assertEqual(cn.main(), 1)
+
     def test_no_needs_fails(self):
         self.assertEqual(bad({}, SKIPPABLE), ["(no needed jobs)"])
 
@@ -45,6 +59,7 @@ class CheckNeedsTests(unittest.TestCase):
         pr_only = set(re.findall(
             r"^  ([\w-]+):\n(?:    name:.*\n)?    if: github\.event_name == 'pull_request'", ci, re.M))
         allow = re.search(r"ALLOW_SKIPPED: (\S+)", ci).group(1).split(",")
+        self.assertTrue(pr_only)
         self.assertEqual(set(allow), pr_only)
 
 

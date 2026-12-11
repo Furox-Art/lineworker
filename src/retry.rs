@@ -80,7 +80,7 @@ pub enum Pace {
 }
 
 /// `Retry-After` as a wait in seconds: a number of seconds, or an HTTP date (RFC 9110)
-/// measured from `now`. A date in the past is no wait.
+/// measured from `now`. A date in the past waits one second.
 fn retry_after_secs(v: &Option<String>, now: i64) -> Option<u64> {
     let s = v.as_deref()?.trim();
     if let Ok(n) = s.parse::<i64>() {
@@ -88,7 +88,7 @@ fn retry_after_secs(v: &Option<String>, now: i64) -> Option<u64> {
     }
     let at = httpdate::parse_http_date(s).ok()?;
     let at = at.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
-    Some((at - now).max(0) as u64)
+    Some((at - now).max(1) as u64)
 }
 
 /// Whether a response is a rate limit and for how long. GitHub answers 403 or 429 with
@@ -299,13 +299,13 @@ mod tests {
             ),
             Pace::TooLong(120)
         );
-        // A date in the past is no wait, and an unparseable value falls back to one second.
+        // A date in the past waits one second, as does an unparseable value.
         assert_eq!(
             pace(
                 &lim(429, Some("Sun, 06 Nov 1994 08:49:37 GMT"), None, None),
                 784111777
             ),
-            Pace::Wait(Duration::from_secs(0))
+            Pace::Wait(Duration::from_secs(1))
         );
         assert_eq!(
             pace(&lim(429, Some("not-a-date"), None, None), 0),

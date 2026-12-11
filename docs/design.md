@@ -442,6 +442,53 @@ kind in a pattern entry is ignored. A listing that fails is one error, counted l
 repository; the other owners are still served. An organization is read first, a user when there is
 no such organization.
 
+### State in a check run (GitHub)
+
+```toml
+state = "checks"   # default "comments"
+```
+
+By default lineworker's records (a rerun was asked, the author's session was told) are hidden
+marker comments on the pull request. With `state = "checks"` on GitHub they go into one check
+run named `lineworker` on the head commit, so the conversation that other people read stays
+clean. A hand-over to a person stays a comment: a person must see it, and it marks the pull
+request for good (it is read by head, like a record). Records are read back from the check runs
+of the head created by lineworker's own app (matched by the app's slug), the same way marked
+comments are trusted only from lineworker's own account, so another app cannot forge a record.
+Each record is stamped with the time it was written, because a check run is edited in place.
+
+It needs the GitHub App with the **Checks: write** permission (a token cannot create check runs
+as an app), and a configuration without an app is refused at start. A run that is `neutral` and
+named `lineworker` is skipped when the checks of a pull request are read, so lineworker's own
+record never counts as a check of the change. Records written earlier as comments are still read.
+
+Gitea: not supported, comments stay. A Gitea commit status has only a short description and no
+body, so it cannot carry a record, and Gitea has no check runs in its API. This is a GitHub-only
+feature, by the forge priority (GitHub first, Gitea second): the Gitea adapter ignores `state`.
+
+Not verified against GitHub itself: the create/update requests are covered by tests of their
+bodies and of reading back, not by a real App (none of Checks: write was available).
+
+### Conditional requests
+
+```toml
+cache_file = "/var/lib/lineworker/cache.json"
+```
+
+With `cache_file`, lineworker remembers the `ETag` and body of each read in that file, sends
+`If-None-Match` on the next run, and uses the remembered body on `304 Not Modified`. On GitHub a
+`304` does not count against the primary rate limit, so a second run over unchanged repositories
+costs mostly 304s (measured on two small public repositories with a token: 22 requests for the
+first run, 5 for the second; the rest are GraphQL reads, which GitHub does not answer with an
+ETag). The file keeps only the entries a run used, holds at most 32 MiB, and a missing or damaged
+file is an empty cache. The key includes a hash of the token, so two tokens never share an answer.
+Nothing is cached without the key, so an ordinary run is unchanged.
+
+The file must survive runs: a CronJob needs a volume (a PersistentVolumeClaim) mounted where
+`cache_file` points; with an `emptyDir` every run starts empty and nothing is saved. Gitea: the
+same code runs, but whether a Gitea server sends `ETag` on its API answers was not verified, and
+without one nothing is cached.
+
 ### Authenticating to GitHub
 
 `GITHUB_TOKEN` (or `GH_TOKEN`) serves a single-owner setup. A fine-grained token has one resource
@@ -543,7 +590,7 @@ interfaces, and each default becomes configurable. Tracked in
 [#79](https://github.com/ansromanov/lineworker/issues/79). Until it lands, this document
 describes the target in the sections above.
 
-**Polling only.** A read that fails to connect (refused, reset, aborted) is repeated up to three times, after 0.5, 1 and 2 seconds: a pod that has just started can be refused for a second or two until its NetworkPolicy is programmed. A read that is rate limited (429, or 403 with `Retry-After` or `x-ratelimit-remaining: 0`) waits for what the forge says (`Retry-After` as seconds or an HTTP date (RFC 9110), measured from now, with a date already past waiting one second, or the reset time), at most 60 seconds and three times; a longer limit fails that repository with the time it lifts, instead of the run sitting idle until its deadline. Writes are never repeated. Every run reads everything again: there are no conditional requests (ETag) yet, which need state kept between runs (see ADR 0001). A long list of repositories costs the API budget of the whole installation.
+**Polling only.** A read that fails to connect (refused, reset, aborted) is repeated up to three times, after 0.5, 1 and 2 seconds: a pod that has just started can be refused for a second or two until its NetworkPolicy is programmed. A read that is rate limited (429, or 403 with `Retry-After` or `x-ratelimit-remaining: 0`) waits for what the forge says (`Retry-After` as seconds or an HTTP date (RFC 9110), measured from now, with a date already past waiting one second, or the reset time), at most 60 seconds and three times; a longer limit fails that repository with the time it lifts, instead of the run sitting idle until its deadline. Writes are never repeated. Reads are conditional when `cache_file` is set (see [Conditional requests](#conditional-requests)); without it every run reads everything again. A long list of repositories costs the API budget of the whole installation.
 
 **State as comments is noisy on other people's projects.** Marked comments are fine for a
 homelab and unwelcome in a project that others read. On GitHub the state could be one check run

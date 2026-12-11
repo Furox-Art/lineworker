@@ -52,6 +52,13 @@ impl GitHub {
         }
     }
 
+    /// The slug of the GitHub App lineworker acts as (its bot login without `[bot]`), when it
+    /// acts as one.
+    pub(crate) fn app_slug(&self) -> Option<String> {
+        let login = self.login.as_deref()?;
+        Some(login.strip_suffix("[bot]").unwrap_or(login).to_string())
+    }
+
     /// Names the account the token acts as, for a token that cannot read `/user`: lineworker
     /// trusts only the markers of its own account.
     pub fn with_login(mut self, login: String) -> GitHub {
@@ -157,9 +164,32 @@ impl GitHub {
     }
 
     fn get_text(&self, path: &str) -> Result<String, String> {
-        let mut res = crate::retry::get(path, || self.request(path).call())?;
-        let status = res.status().as_u16();
-        let body = res.body_mut().read_to_string().unwrap_or_default();
+        let send = |etag: Option<&str>| -> Result<crate::cache::Reply, String> {
+            let mut res = crate::retry::get(path, || {
+                let mut req = self.request(path);
+                if let Some(e) = etag {
+                    req = req.header("If-None-Match", e);
+                }
+                req.call()
+            })?;
+            Ok(crate::cache::Reply {
+                status: res.status().as_u16(),
+                etag: crate::cache::etag_of(&res),
+                body: res.body_mut().read_to_string().unwrap_or_default(),
+            })
+        };
+        let reply = match crate::cache::global() {
+            Some(cache) => {
+                let key = crate::cache::key(
+                    self.login.as_deref(),
+                    self.token.as_deref(),
+                    &format!("{}{path}", self.api),
+                );
+                crate::cache::cached_get(cache, &key, send)?
+            }
+            None => send(None)?,
+        };
+        let (status, body) = (reply.status, reply.body);
         if !(200..300).contains(&status) {
             let message = serde_json::from_str::<Value>(&body)
                 .ok()
@@ -244,6 +274,17 @@ impl Forge for GitHub {
             let head_commit = self.get(&format!("{r}/commits/{head}"))?;
             let runs = self.get(&format!("{r}/commits/{head}/check-runs?per_page=100"))?;
             let statuses = self.get(&format!("{r}/commits/{head}/status"))?;
+            // State kept in check runs (`state = "checks"`): read from the runs of this head.
+            let records: Vec<(String, Time)> = match self.app_slug() {
+                Some(slug) if crate::github_checks::enabled() => {
+                    let ours = self.get(&format!(
+                        "{r}/commits/{head}/check-runs?check_name={}&per_page=100",
+                        crate::github_checks::NAME
+                    ))?;
+                    crate::github_checks::records(&ours, &slug)
+                }
+                _ => vec![],
+            };
             // Every page: lineworker's markers may be anywhere in a long discussion.
             let reviews = Value::Array(self.get_all(&format!("{r}/pulls/{number}/reviews?"))?);
             let comments = Value::Array(self.get_all(&format!("{r}/issues/{number}/comments?"))?);
@@ -265,6 +306,7 @@ impl Forge for GitHub {
                 checks: checks(&runs, &statuses, &required),
                 reviews: &reviews,
                 comments: &comments,
+                records: &records,
                 base_moved_at,
             }));
         }
@@ -338,6 +380,10 @@ pub fn checks(runs: &Value, statuses: &Value, required: &[String]) -> Vec<Check>
         .as_array()
         .into_iter()
         .flatten()
+        // lineworker's own record is not a check of the change.
+        .filter(|run| {
+            !(run["name"] == crate::github_checks::NAME && run["app"]["slug"] != "github-actions")
+        })
         .map(|run| {
             let name = run["name"].as_str().unwrap_or_default().to_string();
             let state = match (run["status"].as_str(), run["conclusion"].as_str()) {
@@ -612,6 +658,8 @@ pub struct PullData<'a> {
     pub checks: Vec<Check>,
     pub reviews: &'a Value,
     pub comments: &'a Value,
+    /// Records kept in check runs, read like marked comments.
+    pub records: &'a [(String, Time)],
     pub base_moved_at: Time,
 }
 
@@ -683,7 +731,10 @@ pub fn pull_request(d: PullData<'_>) -> PullRequest {
         author_comments: author_comments(&comments, &author),
         review_threads: d.review_threads,
         author_session: None,
-        history: markers::history(markers::trusted(&comments, d.me)),
+        history: markers::history(
+            markers::trusted(&comments, d.me)
+                .chain(d.records.iter().map(|(b, at)| (b.as_str(), *at))),
+        ),
         author,
     }
 }

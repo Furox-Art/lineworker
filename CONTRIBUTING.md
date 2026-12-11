@@ -24,6 +24,14 @@ Without `just`, run what the `justfile` runs: `cargo fmt --all -- --check`,
 `python3 scripts/check-file-size.py`, `cargo clippy --all-targets --locked -- -D warnings` and
 `cargo test --locked`.
 
+Fuzzing (the parsers that take outside input) runs weekly in CI; locally, with a nightly
+toolchain and `cargo install cargo-fuzz`: `cargo fuzz run config_parse` from the repository root
+(targets: `config_parse`, `marker_history`, `infra_log`).
+
+The documentation site (mdBook, `docs/`): `cargo install mdbook --version 0.5.3 --locked`, then
+`mdbook serve docs`. It includes `docs/design.md`, the ADRs, `ROADMAP.md` and the `deploy/`
+READMEs, so edit those files, not copies.
+
 ## How the code is organised
 
 Decisions are pure functions (`classify`, `decide`, `plan`); the network sits behind traits
